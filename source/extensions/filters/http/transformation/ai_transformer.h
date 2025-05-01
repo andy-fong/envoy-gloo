@@ -4,9 +4,11 @@
 
 #include "api/envoy/config/filter/http/transformation/v2/transformation_filter.pb.validate.h"
 
+#include "ai_stateflags.h"
 #include "envoy/http/filter.h"
 #include "nlohmann/json.hpp"
 #include "source/common/common/logger.h"
+#include "source/common/common/hex.h"
 #include "source/common/common/matchers.h"
 #include "source/common/common/utility.h"
 #include "source/common/http/header_utility.h"
@@ -114,7 +116,9 @@ public:
   AiTransformer(
       const envoy::api::v2::filter::http::AiTransformation &transformation,
       google::protobuf::BoolValue log_request_response_info);
-  virtual ~AiTransformer() = default;
+  virtual ~AiTransformer() {
+    ENVOY_LOG(trace, "AiTransformer destructor called");
+  };
 
   void transform(Http::RequestOrResponseHeaderMap &map,
                  Http::RequestHeaderMap *request_headers,
@@ -123,7 +127,7 @@ public:
   bool passthrough_body() const override { return false; };
 
 private:
-  std::tuple<bool, bool>
+  std::tuple<AiStateFlags, std::string>
   transformHeaders(Http::RequestHeaderMap *request_headers,
                    Envoy::Upstream::MetadataConstSharedPtr endpoint_metadata,
                    Http::StreamFilterCallbacks &callbacks,
@@ -132,6 +136,7 @@ private:
                      Envoy::Upstream::MetadataConstSharedPtr endpoint_metadata,
                      Buffer::Instance &body,
                      Http::StreamFilterCallbacks &callbacks,
+                     AiStateFlags state_flags,
                      const std::string &model) const;
 
   bool enable_chat_streaming_{false};

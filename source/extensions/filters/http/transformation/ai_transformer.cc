@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <functional>
 #include <regex>
+#include <thread>
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_replace.h"
+#include "ai_stateflags.h"
 #include "source/common/common/logger.h"
 #include "source/common/common/regex.h"
 #include "source/common/common/utility.h"
@@ -91,6 +93,15 @@ std::string lookupEndpointMetadata(
 std::string replaceModelInPath(std::string_view original_path,
                                std::string_view model) {
   return absl::StrReplaceAll(original_path, {{"{{model}}", model}});
+}
+
+const Regex::CompiledGoogleReMatcher &openAiApiRegex() {
+  CONSTRUCT_ON_FIRST_USE(Regex::CompiledGoogleReMatcherNoSafetyChecks,
+                         ".*(/v[0-9]+[a-z]*)/chat/completions.*");
+}
+
+bool isOpenAiApiRequest(std::string_view path) {
+  return openAiApiRegex().match(path); 
 }
 
 /**
@@ -465,6 +476,41 @@ bool addPrompts(const std::string &schema, json &json_body,
   return true;
 }
 
+/**
+ * @brief Get the Vertex Ai Project Location Path object
+ *        This is the base path used for various API endpoints in a Vertex AI project
+ * 
+ * @param path The path set by the control plane for using a gemini model 
+ * @return std::string 
+ */
+std::string getVertexAiProjectLocationPath(const std::string &path) {
+  // the base_path of VertexAI set by the control plane looks like this:
+  // 	"/" + api_version + "/projects/" + data.GetProjectId() + "/locations/" + data.GetLocation() + "/publishers/" + publisher + "/models/{{model}}:" 
+
+  auto pos = path.find("/publishers");
+  if (pos != std::string::npos) {
+    pos += 1; // include the '/'
+  }
+
+  return path.substr(0, pos);
+}
+
+/**
+ * @brief Get the Vertex Ai Open Ai Compatibility Mode Path
+ * 
+ * @param gemini_path The path set by the control plane for using a gemini model 
+ * @return std::string 
+ */
+std::string getVertexAiOpenAiCompatibilityModePath(const std::string &gemini_path) {
+  auto path = getVertexAiProjectLocationPath(gemini_path);
+  absl::StrAppend(&path, "endpoints/openapi/chat/completions");
+  return path;
+}
+
+std::string getGeminiOpenAiCompatibilityModePath() {
+  return std::string{"/v1beta/chat/completions"};
+}
+
 } // namespace
 
 PromptEnrichment::PromptEnrichment(
@@ -493,15 +539,28 @@ AiTransformer::AiTransformer(
   for (const auto &field_default : transformation.field_defaults()) {
     field_defaults_.emplace_back(field_default);
   }
+  ENVOY_LOG(trace, "AiTransformer constructor called");
 };
 
-std::tuple<bool, bool> AiTransformer::transformHeaders(
+/**
+ * @brief Transform the Path, inject Auth token base on the AI provider, json_schema.
+ *        In Unified API mode, this function will also return a model override for some
+ *        provider might need a model override to be set in the openai request body later in transformBody(). 
+ * 
+ * @param request_headers 
+ * @param endpoint_metadata 
+ * @param callbacks 
+ * @param model 
+ * @return std::tuple<AiStateFlags, std::string> the AiStateFlags and model override. 
+ */
+std::tuple<AiStateFlags, std::string> AiTransformer::transformHeaders(
     Http::RequestHeaderMap *request_headers,
     Envoy::Upstream::MetadataConstSharedPtr endpoint_metadata,
     Http::StreamFilterCallbacks &callbacks, const std::string &model) const {
   std::string path;
-  bool in_bypass_mode = false;
-  bool update_model_in_body = false;
+  AiStateFlags flags = AiStateFlags::None;
+  std::string model_override;
+
   auto provider = lookupEndpointMetadata(endpoint_metadata, "provider");
   bool in_auth_token_passthru_mode = false;
   auto auth_token = lookupEndpointMetadata(endpoint_metadata, "auth_token");
@@ -511,6 +570,11 @@ std::tuple<bool, bool> AiTransformer::transformHeaders(
   }
 
   std::string_view original_path = getRequestPath(request_headers);
+  auto json_schema = lookupEndpointMetadata(endpoint_metadata, "json_schema");
+  if (isOpenAiApiRequest(original_path) && json_schema != AiTransformerConstants::get().SCHEMA_OPENAI) {
+    flags |= AiStateFlags::InUnifiedApiMode;
+  }
+
   if (provider == AiTransformerConstants::get().PROVIDER_AZURE) {
     ASSERT(!model.empty(), "Azure OpenAI: required model setting is missing!");
     path = replaceModelInPath(lookupEndpointMetadata(endpoint_metadata, "path"),
@@ -520,15 +584,20 @@ std::tuple<bool, bool> AiTransformer::transformHeaders(
                          auth_token, in_auth_token_passthru_mode);
   } else if (provider == AiTransformerConstants::get().PROVIDER_GEMINI) {
     ASSERT(!model.empty(), "Gemini: required model setting is missing!");
-    path = replaceModelInPath(
-        lookupEndpointMetadata(endpoint_metadata, "base_path"), model);
-    if (enable_chat_streaming_) {
-      absl::StrAppend(
-          &path, AiTransformerConstants::get().GEMINI_STREAM_GENERATE_CONTENT,
-          "?", AiTransformerConstants::get().GEMINI_STREAM_QS_PARAM);
+    if (flags & AiStateFlags::InUnifiedApiMode) {
+      flags |= AiStateFlags::NeedBodyModification; // Need to update the model in the body
+      path = getGeminiOpenAiCompatibilityModePath();
     } else {
-      absl::StrAppend(&path,
-                      AiTransformerConstants::get().GEMINI_GENERATE_CONTENT);
+      path = replaceModelInPath(
+          lookupEndpointMetadata(endpoint_metadata, "base_path"), model);
+      if (enable_chat_streaming_) {
+        absl::StrAppend(
+            &path, AiTransformerConstants::get().GEMINI_STREAM_GENERATE_CONTENT,
+            "?", AiTransformerConstants::get().GEMINI_STREAM_QS_PARAM);
+      } else {
+        absl::StrAppend(&path,
+                        AiTransformerConstants::get().GEMINI_GENERATE_CONTENT);
+      }
     }
 
     // Gemini doc is still using the `key` qs param but the Google GenAI sdk has
@@ -545,21 +614,29 @@ std::tuple<bool, bool> AiTransformer::transformHeaders(
                          auth_token, in_auth_token_passthru_mode);
   } else if (provider == AiTransformerConstants::get().PROVIDER_VERTEXAI) {
     ASSERT(!model.empty(), "VertexAI: required model setting is missing!");
-    path = replaceModelInPath(
-        lookupEndpointMetadata(endpoint_metadata, "base_path"), model);
-    auto model_path = lookupEndpointMetadata(endpoint_metadata, "model_path");
-    if (model_path.empty()) {
-      if (enable_chat_streaming_) {
-        absl::StrAppend(
-            &path, AiTransformerConstants::get().GEMINI_STREAM_GENERATE_CONTENT,
-            "?", AiTransformerConstants::get().GEMINI_STREAM_QS_PARAM);
-      } else {
-        absl::StrAppend(&path,
-                        AiTransformerConstants::get().GEMINI_GENERATE_CONTENT);
-      }
+    auto base_path = lookupEndpointMetadata(endpoint_metadata, "base_path");
+    if (flags & AiStateFlags::InUnifiedApiMode) {
+      flags |= AiStateFlags::NeedBodyModification; // Need to update the model in the body
+      // TODO: the model needs to be {{publisher}}/{{model}} or you will get 400. return a model override ?
+      model_override = lookupEndpointMetadata(endpoint_metadata, "publisher");
+      absl::StrAppend(&model_override, "/", model);
+      path = getVertexAiOpenAiCompatibilityModePath(base_path);
     } else {
-      // Assuming model_path contains the correct qs params as well
-      absl::StrAppend(&path, model_path);
+      path = replaceModelInPath(base_path, model);
+      auto model_path = lookupEndpointMetadata(endpoint_metadata, "model_path");
+      if (model_path.empty()) {
+        if (enable_chat_streaming_) {
+          absl::StrAppend(
+              &path, AiTransformerConstants::get().GEMINI_STREAM_GENERATE_CONTENT,
+              "?", AiTransformerConstants::get().GEMINI_STREAM_QS_PARAM);
+        } else {
+          absl::StrAppend(&path,
+                          AiTransformerConstants::get().GEMINI_GENERATE_CONTENT);
+        }
+      } else {
+        // Assuming model_path contains the correct qs params as well
+        absl::StrAppend(&path, model_path);
+      }
     }
 
     setBearerAuthTokenHeader(request_headers, auth_token,
@@ -572,10 +649,10 @@ std::tuple<bool, bool> AiTransformer::transformHeaders(
 
     if (is_platform_api_request) {
       path = std::move(new_path);
-      in_bypass_mode = true;
+      flags |= AiStateFlags::InBypassMode;
     } else {
       if (!model.empty()) {
-        update_model_in_body = true;
+        flags |= AiStateFlags::NeedBodyModification;
       }
       path = lookupEndpointMetadata(endpoint_metadata, "path");
       if (path.empty()) {
@@ -604,13 +681,14 @@ std::tuple<bool, bool> AiTransformer::transformHeaders(
     request_headers->setPath(path);
   }
 
-  return {in_bypass_mode, update_model_in_body};
+  return {flags, std::move(model_override)};
 }
 
 void AiTransformer::transformBody(
     Http::RequestHeaderMap *request_headers,
     Envoy::Upstream::MetadataConstSharedPtr endpoint_metadata,
     Buffer::Instance &body, Http::StreamFilterCallbacks &callbacks,
+    AiStateFlags state_flags,
     const std::string &model) const {
   bool body_modified = false;
   json json_body;
@@ -629,7 +707,7 @@ void AiTransformer::transformBody(
     return true;
   };
 
-  if (!model.empty()) {
+  if (state_flags & AiStateFlags::NeedBodyModification && !model.empty()) {
     if (!parseJson()) {
       return;
     }
@@ -693,7 +771,7 @@ void AiTransformer::transformBody(
   }
 }
 
-void AiTransformer::transform(Http::RequestOrResponseHeaderMap & /*header_map*/,
+void AiTransformer::transform(Http::RequestOrResponseHeaderMap &/*header_map*/,
                               Http::RequestHeaderMap *request_headers,
                               Buffer::Instance &body,
                               Http::StreamFilterCallbacks &callbacks) const {
@@ -724,15 +802,15 @@ void AiTransformer::transform(Http::RequestOrResponseHeaderMap & /*header_map*/,
     return;
   }
 
+  // is_openai_api_request_ = isOpenAiApiRequest(getRequestPath(request_headers));
   auto model = lookupEndpointMetadata(endpoint_metadata, "model");
-  auto [in_bypass_mode, update_model_in_body] =
-      transformHeaders(request_headers, endpoint_metadata, callbacks, model);
-  if (in_bypass_mode || body.length() == 0) {
+  auto [state_flags, model_override] = transformHeaders(request_headers, endpoint_metadata, callbacks, model);
+  if (state_flags & AiStateFlags::InBypassMode || body.length() == 0) {
     return;
   }
 
   transformBody(request_headers, endpoint_metadata, body, callbacks,
-                update_model_in_body ? model : std::string{""});
+                state_flags, model_override.empty() ? model : model_override);
 }
 
 } // namespace Transformation

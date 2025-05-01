@@ -112,6 +112,7 @@ envoy_cc_library(
     ],
     hdrs = [
         "ai_transformer.h",
+        "ai_stateflags.h",
     ],
     repository = "@envoy",
     deps = [
