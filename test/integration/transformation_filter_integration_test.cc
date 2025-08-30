@@ -165,8 +165,8 @@ public:
   void initialize() override {
 
     const std::string default_filter =
-        loadListenerConfig(filter_transformation_string_, matcher_string_);
-      
+        loadListenerConfig(filter_transformation_string_, matcher_string_, auto_websocket_passthrough_);
+    std::cout << "default_filter: " << default_filter << std::endl;  
     setUpstreamProtocol(Http::CodecType::HTTP1);
     config_helper_.prependFilter(default_filter, downstream_filter_);
 
@@ -216,14 +216,29 @@ public:
     ASSERT_TRUE(response->waitForEndStream());
   }
 
+  void processWebsocketRequest(IntegrationStreamDecoderPtr &response) {
+    waitForNextUpstreamRequest();
+    upstream_request_->encodeHeaders(
+        Http::TestRequestHeaderMapImpl{{":status", "101"},
+                                       {"upgrade", "websocket"},
+                                       {"connection", "Upgrade"},
+                                       {"sec-webSocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="},
+                                       {"sec-webSocket-protocol", "chat"}},
+        true);
+
+    ASSERT_TRUE(response->waitForEndStream());
+  }
+
   std::string transformation_string_{DEFAULT_TRANSFORMATION};
   std::string filter_transformation_string_{DEFAULT_FILTER_TRANSFORMATION};
   std::string matcher_string_{DEFAULT_MATCHER};
   bool downstream_filter_{true};
+  bool auto_websocket_passthrough_{false};
 
 private:
   std::string loadListenerConfig(const std::string &transformation_config_str,
-                                 const std::string &matcher_str) {
+                                 const std::string &matcher_str,
+                                 bool auto_websocket_passthrough) {
 
     envoy::api::v2::filter::http::TransformationRule transformation_rule;
     envoy::api::v2::filter::http::TransformationRule_Transformations
@@ -239,6 +254,10 @@ private:
 
     envoy::api::v2::filter::http::FilterTransformations filter_config;
     *filter_config.mutable_transformations()->Add() = transformation_rule;
+
+    if (auto_websocket_passthrough) {
+      filter_config.set_auto_websocket_passthrough(auto_websocket_passthrough);
+    }
 
     HttpFilter filter;
     filter.set_name(
@@ -832,5 +851,32 @@ TEST_P(TransformationFilterIntegrationTest, EscapeCharactersTransformRawStringCa
   auto actual_response_body = json::parse(response->body());
   auto expected_response_body = R"({"Bar":"\\\"baz\\\""})"_json;
   EXPECT_EQ(expected_response_body, actual_response_body);
+}
+
+TEST_P(TransformationFilterIntegrationTest, AutoWebsocketPassthrough) {
+  auto_websocket_passthrough_ = true;
+  initialize();
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":authority", "www.solo.io"},
+                                                 {":path", "/ws-endpoint"},
+                                                 {"upgrade", "websocket"},
+                                                 {"connection", "Upgrade"},
+                                                 {"sec-webSocket-key", "dGhlIHNhbXBsZSBub25jZQ=="},
+                                                 {"sec-webSocket-version", "13"},
+                                                 {"sec-webSocket-protocol", "chat, superchat"},
+                                                 {"origin", "https://www.solo.io"}};
+
+  // auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  auto encoder_decoder = codec_client_->startRequest(request_headers);
+
+  auto downstream_request = &encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  Buffer::OwnedImpl data{};
+  codec_client_->sendData(*downstream_request, data, false);
+  processWebsocketRequest(response);
+  EXPECT_EQ("101", upstream_request_->headers().get(Http::LowerCaseString(":status"))[0]
+                               ->value().getStringView());
+
 }
 } // namespace Envoy
